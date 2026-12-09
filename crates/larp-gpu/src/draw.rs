@@ -5643,6 +5643,10 @@ impl State {
             built.entries.clear();
             built.bytes.clear();
             let count = tablefill::entries(described, &mut built.entries)?;
+            // SAFETY: an entry of the table in the view heap, 32 bytes (as
+            // the walk below reads it).
+            let record = |k: u32| title(k).map(|_| unsafe { (handle(k) as *const [u64; 4]).read_unaligned() });
+            reuse::note(list.id(), heap_key, described, count, &built.entries, record, from_before);
             if from_before
                 && built.entries.len() == built.before.len()
                 && (built.records.len() != built.entries.len()
@@ -8113,5 +8117,143 @@ mod hud_scissors_reuse_tests {
         map_hud_scissors_into(&mut output, &[], viewport);
         assert!(output.is_empty());
         assert_eq!(output.capacity(), capacity);
+    }
+}
+
+/// How many lists built anew ([`State::stand`]) were already built before:
+/// the same view heap, description, size, entries and the entries' 32-byte
+/// records as a list built earlier. Such a list's words could be taken from
+/// the earlier one rather than walked again entry by entry; this counts
+/// them, and changes nothing. Said every 300 frames, as a frame's average:
+/// lists built, of them carried from the fill before at their root slot
+/// (already reused in part), the same as one built in the same host list,
+/// in another host list of the same frame, or in an earlier frame; and the
+/// entries of those that were the same.
+mod reuse {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    use crate::tablefill::{self, Described};
+
+    const BUILT: usize = 0;
+    const CARRIED: usize = 1;
+    const SAME_LIST: usize = 2;
+    const SAME_FRAME: usize = 3;
+    const EARLIER: usize = 4;
+    const SAME_ENTRIES: usize = 5;
+    const ALL_ENTRIES: usize = 6;
+    static N: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+    static SAID_AT: AtomicU64 = AtomicU64::new(0);
+    /// Key of a list built, to the host list and frame it was built in.
+    static SEEN: Mutex<Option<HashMap<u64, (u64, u64)>>> = Mutex::new(None);
+    const SEEN_MOST: usize = 1 << 17;
+    const EVERY: u64 = 300;
+
+    fn mix(h: u64, w: u64) -> u64 {
+        (h ^ w).wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(29)
+    }
+
+    /// The key of a list: everything a build reads to make its words.
+    pub(super) fn key(
+        heap: usize,
+        described: Described,
+        count: u32,
+        entries: &[u32],
+        record: impl Fn(u32) -> Option<[u64; 4]>,
+    ) -> u64 {
+        let (kind, what) = match described {
+            Described::None => (0, 0),
+            Described::Transient(layout) => (1, layout),
+            Described::Persistent(i) => (2, u64::from(i)),
+        };
+        let mut h = mix(mix(mix(heap as u64, kind), what), u64::from(count));
+        for &e in entries {
+            h = mix(h, u64::from(e));
+            match record(e & tablefill::INDEX) {
+                Some(r) => r.iter().for_each(|&w| h = mix(h, w)),
+                None => h = mix(h, u64::MAX),
+            }
+        }
+        h
+    }
+
+    pub(super) fn note(
+        list: u64,
+        heap: usize,
+        described: Described,
+        count: u32,
+        entries: &[u32],
+        record: impl Fn(u32) -> Option<[u64; 4]>,
+        carried: bool,
+    ) {
+        let key = key(heap, described, count, entries, record);
+        let frame = crate::frame::current();
+        let before = {
+            let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+            let seen = seen.get_or_insert_with(HashMap::new);
+            if seen.len() >= SEEN_MOST {
+                seen.clear();
+            }
+            seen.insert(key, (list, frame))
+        };
+        let n = entries.len() as u64;
+        N[BUILT].fetch_add(1, Relaxed);
+        N[ALL_ENTRIES].fetch_add(n, Relaxed);
+        N[CARRIED].fetch_add(u64::from(carried), Relaxed);
+        if let Some((l, f)) = before {
+            let which = if l == list {
+                SAME_LIST
+            } else if f == frame {
+                SAME_FRAME
+            } else {
+                EARLIER
+            };
+            N[which].fetch_add(1, Relaxed);
+            N[SAME_ENTRIES].fetch_add(n, Relaxed);
+        }
+        let at = SAID_AT.load(Relaxed);
+        if at == 0 {
+            let _ = SAID_AT.compare_exchange(0, frame.max(1), Relaxed, Relaxed);
+            return;
+        }
+        if frame < at + EVERY || SAID_AT.compare_exchange(at, frame, Relaxed, Relaxed).is_err() {
+            return;
+        }
+        let frames = (frame - at) as f64;
+        let c: Vec<f64> = N.iter().map(|n| n.swap(0, Relaxed) as f64 / frames).collect();
+        tracing::info!(
+            "descriptor table lists built anew per frame: {:.0} ({:.0} carried in part from the fill before), \
+             already built with the same entries and records: {:.0} in the same host list, {:.0} in another \
+             list of the frame, {:.0} in an earlier frame; entries {:.0} of {:.0} in those",
+            c[BUILT],
+            c[CARRIED],
+            c[SAME_LIST],
+            c[SAME_FRAME],
+            c[EARLIER],
+            c[SAME_ENTRIES],
+            c[ALL_ENTRIES],
+        );
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn the_key_follows_every_part_a_build_reads() {
+            let rec = |k: u32| (k < 2).then_some([u64::from(k), 1, 2, 3]);
+            let base = key(1, Described::Transient(7), 2, &[0, 1], rec);
+            assert_eq!(base, key(1, Described::Transient(7), 2, &[0, 1], rec));
+            assert_ne!(base, key(2, Described::Transient(7), 2, &[0, 1], rec));
+            assert_ne!(base, key(1, Described::Transient(8), 2, &[0, 1], rec));
+            assert_ne!(base, key(1, Described::Persistent(7), 2, &[0, 1], rec));
+            assert_ne!(base, key(1, Described::Transient(7), 3, &[0, 1], rec));
+            assert_ne!(base, key(1, Described::Transient(7), 2, &[1, 0], rec));
+            let other = |k: u32| (k < 2).then_some([u64::from(k), 1, 2, 4]);
+            assert_ne!(base, key(1, Described::Transient(7), 2, &[0, 1], other));
+            let fewer = |k: u32| (k < 1).then_some([u64::from(k), 1, 2, 3]);
+            assert_ne!(base, key(1, Described::Transient(7), 2, &[0, 1], fewer));
+        }
     }
 }
