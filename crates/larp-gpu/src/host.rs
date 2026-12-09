@@ -8387,16 +8387,7 @@ impl Host {
                 });
             }
             if let Some((ref queued, ref buffer)) = heap {
-                for q in queued {
-                    copies.push(CopyRef {
-                        class: CopyClass::Heap,
-                        to: buffer,
-                        from: &q.buffer,
-                        offset: q.offset,
-                        at: q.at,
-                        len: q.len,
-                    });
-                }
+                copies.extend(crate::heapfeed::copy_refs(queued, buffer));
             }
             if !can_inline || !self.copy_send_inline_graphics(number, &copies) {
                 if !pieces.is_empty() && can_inline {

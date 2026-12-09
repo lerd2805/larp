@@ -1806,19 +1806,7 @@ pub(crate) fn send(host: &crate::host::Host, number: u64) {
     if crate::cardzones::times() {
         lie(&queued);
     }
-    // Borrow both destination (`&buffer`) and source (`&q.buffer`) via `CopyRef`
-    // so `copy_send_refs` performs zero per-copy COM AddRef/Release traffic.
-    let copies: Vec<CopyRef<'_>> = queued
-        .iter()
-        .map(|q| CopyRef {
-            class: CopyClass::Heap,
-            to: &buffer,
-            from: &q.buffer,
-            offset: q.offset,
-            at: q.at,
-            len: q.len,
-        })
-        .collect();
+    let copies = copy_refs(&queued, &buffer);
     host.copy_send_refs(number, &copies);
     // A buffer of its own is kept until this submission has finished (its
     // queue ran behind the copy); an arena's piece by its arena.
@@ -1829,9 +1817,138 @@ pub(crate) fn send(host: &crate::host::Host, number: u64) {
     }
 }
 
+/// The copies of `queued` to the fed heap's card buffer `buffer`, as they
+/// go to the copy queue: the bytes each puts there that no later one of
+/// them overwrites ([`visible`]), in the order of where they go.
+///
+/// The feed queues a range again when the title announces it again, so a
+/// send holds copies that overlap one before it (a run had 1,207 of some
+/// 5,000 a frame begin inside bytes another reached). Sent as they are,
+/// every overlap is a run of its own behind a barrier on the copy queue
+/// (`copy_runs`), the queue's work drained at each, and the overwritten
+/// bytes cross the bus for nothing. The later copy wins either way, so
+/// what reaches the card is the same. Both destination and sources are
+/// borrowed (`CopyRef`): no COM reference traffic per copy.
+pub(crate) fn copy_refs<'a>(queued: &'a [Queued], buffer: &'a ID3D12Resource) -> Vec<CopyRef<'a>> {
+    visible(queued.len(), |i| (queued[i].at, queued[i].len))
+        .into_iter()
+        .map(|(i, skip, len)| {
+            let q = &queued[i];
+            CopyRef {
+                class: CopyClass::Heap,
+                to: buffer,
+                from: &q.buffer,
+                offset: q.offset + skip,
+                at: q.at + skip,
+                len,
+            }
+        })
+        .collect()
+}
+
+/// Of `n` copies to one buffer, `copy(i) = (at, len)` in the order they
+/// are made, the pieces later copies leave alone: `(i, skip, len)`, bytes
+/// `[at + skip, at + skip + len)` of copy `i`, apart and sorted by where
+/// they go. Copies are walked from the last, with the bytes those after
+/// it cover as sorted, apart ranges (touching ones joined).
+fn visible(n: usize, copy: impl Fn(usize) -> (u64, u64)) -> Vec<(usize, u64, u64)> {
+    let mut covered: std::collections::BTreeMap<u64, u64> = std::collections::BTreeMap::new();
+    let mut out = Vec::with_capacity(n);
+    let mut meets: Vec<(u64, u64)> = Vec::new();
+    for i in (0..n).rev() {
+        let (at, len) = copy(i);
+        let Some(end) = at.checked_add(len).filter(|_| len > 0) else { continue };
+        // The covered ranges that overlap or touch [at, end), ascending.
+        meets.clear();
+        meets.extend(covered.range(..=end).rev().take_while(|&(_, &e)| e >= at).map(|(&s, &e)| (s, e)));
+        meets.reverse();
+        let mut from = at;
+        for &(s, e) in &meets {
+            if s > from {
+                out.push((i, from - at, s.min(end) - from));
+            }
+            from = from.max(e);
+        }
+        if from < end {
+            out.push((i, from - at, end - from));
+        }
+        let (mut lo, mut hi) = (at, end);
+        for &(s, e) in &meets {
+            covered.remove(&s);
+            lo = lo.min(s);
+            hi = hi.max(e);
+        }
+        covered.insert(lo, hi);
+    }
+    out.sort_unstable_by_key(|&(i, skip, _)| copy(i).0 + skip);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What each byte of the destination holds after the copies in order
+    /// (the copy's index), against the same after [`visible`]'s pieces.
+    fn painted(n: usize, copies: &[(u64, u64)], pieces: Option<&[(usize, u64, u64)]>) -> Vec<Option<usize>> {
+        let mut dest = vec![None; n];
+        match pieces {
+            None => {
+                for (i, &(at, len)) in copies.iter().enumerate() {
+                    dest[at as usize..(at + len) as usize].fill(Some(i));
+                }
+            }
+            Some(pieces) => {
+                for &(i, skip, len) in pieces {
+                    let at = (copies[i].0 + skip) as usize;
+                    assert!(dest[at..at + len as usize].iter().all(Option::is_none), "pieces overlap");
+                    dest[at..at + len as usize].fill(Some(i));
+                }
+            }
+        }
+        dest
+    }
+
+    #[test]
+    fn overlapping_copies_leave_only_what_later_ones_do_not_overwrite() {
+        let cases: &[&[(u64, u64)]] = &[
+            &[],
+            &[(0, 10)],
+            &[(0, 10), (20, 10)],
+            &[(0, 10), (5, 10)],
+            &[(5, 10), (0, 10)],
+            &[(0, 30), (10, 5)],
+            &[(10, 5), (0, 30)],
+            &[(0, 10), (10, 10), (5, 10)],
+            &[(0, 40), (5, 5), (20, 5), (0, 0), (30, 20)],
+            &[(0, 8), (0, 8), (0, 8)],
+        ];
+        for copies in cases {
+            let pieces = visible(copies.len(), |i| copies[i]);
+            assert_eq!(painted(64, copies, Some(&pieces)), painted(64, copies, None), "{copies:?}");
+            assert!(pieces.windows(2).all(|w| copies[w[0].0].0 + w[0].1 < copies[w[1].0].0 + w[1].1));
+            assert!(pieces.iter().all(|p| p.2 > 0));
+        }
+        // A copy whose middle a later one overwrites goes as its two ends.
+        assert_eq!(visible(2, |i| [(0, 30), (10, 5)][i]), vec![(0, 0, 10), (1, 0, 5), (0, 15, 15)]);
+    }
+
+    #[test]
+    fn overlapping_copies_against_a_model_of_random_sends() {
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut next = move |m: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % m
+        };
+        for _ in 0..500 {
+            let n = next(40) as usize;
+            let copies: Vec<(u64, u64)> = (0..n).map(|_| (next(200), next(60))).collect();
+            let pieces = visible(n, |i| copies[i]);
+            assert_eq!(painted(260, &copies, Some(&pieces)), painted(260, &copies, None), "{copies:?}");
+        }
+    }
 
     fn old_outside(from: usize, to: usize, skip: &[(usize, usize)]) -> Vec<(usize, usize)> {
         let mut out = Vec::new();
