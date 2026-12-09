@@ -385,7 +385,14 @@ impl Feed {
     /// first; what of it is not used stays there for the caller to drop
     /// with the lock let go. `Err`: the range needs upload memory not yet
     /// made, and nothing was taken or queued.
-    fn queue(&mut self, start: usize, from: usize, to: usize, made: &mut Option<Made>) -> Result<(), Want> {
+    fn queue(
+        &mut self,
+        start: usize,
+        from: usize,
+        to: usize,
+        made: &mut Option<Made>,
+        #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))] event: Option<Event>,
+    ) -> Result<(), Want> {
         let len = (to - from) as u64;
         let Piece { buffer, offset, data, arena } = self.staging.cut_from(len, made)?;
         // With the check: taken into the model, and from there into the
@@ -393,7 +400,17 @@ impl Feed {
         #[cfg(feature = "diagnostics")]
         if let Some(model) = &mut self.model {
             let beside = &mut model[from - start..to - start];
-            take(from, beside.as_mut_ptr(), to - from);
+            match event {
+                // An announcement: what of it is the same as what went up
+                // before, counted before the model takes the new bytes.
+                Some(event) => {
+                    let mut now = vec![0u8; to - from];
+                    take(from, now.as_mut_ptr(), to - from);
+                    same::count(event, beside, &now);
+                    beside.copy_from_slice(&now);
+                }
+                None => take(from, beside.as_mut_ptr(), to - from),
+            }
             // SAFETY: `data` is mapped upload memory of `to - from` bytes,
             // apart from the model.
             unsafe { std::ptr::copy_nonoverlapping(beside.as_ptr(), data, to - from) };
@@ -436,7 +453,7 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
         if check_on() {
             feed.model = Some(vec![0; end - start]);
         }
-        if let Err(want) = feed.queue(start, start, end, &mut made) {
+        if let Err(want) = feed.queue(start, start, end, &mut made, None) {
             #[cfg(feature = "diagnostics")]
             {
                 feed.model = None;
@@ -664,7 +681,7 @@ pub fn written(address: usize, len: usize, event: Event) {
             let pieces = outside(from, to, &feed.cards_own);
             let mut kept = 0;
             for (a, b) in pieces {
-                match feed.queue(start, a, b, &mut made) {
+                match feed.queue(start, a, b, &mut made, Some(event)) {
                     Ok(()) => {
                         kept += b - a;
                         count(2 * event as usize, 1);
@@ -774,6 +791,101 @@ pub fn flipped() {
 /// card's own ranges.
 #[cfg(feature = "diagnostics")]
 static CHECKED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// With the check: how much of each announcement was already on the card,
+/// the bytes the same as the model (what went up for them before), in runs
+/// of [`same::GRAIN`] bytes from the announcement's start. What a feed that
+/// sent changed runs alone would spare of the copy queue's bytes.
+#[cfg(feature = "diagnostics")]
+mod same {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use super::{EVENTS, Event};
+
+    /// The run by which the bytes are compared.
+    pub(super) const GRAIN: usize = 64;
+
+    /// Every [`Event`], in the order of its number.
+    const ALL: [Event; EVENTS] = [
+        Event::WriteBack,
+        Event::Flip,
+        Event::TransientRelease,
+        Event::TransientKick,
+        Event::TransientRetired,
+        Event::Material,
+        Event::RecordPool,
+        Event::InstanceLists,
+        Event::Layer,
+    ];
+
+    /// Per event since the last report: bytes announced, bytes in runs the
+    /// same as before, runs that differ.
+    static COUNTS: [AtomicU64; 3 * EVENTS] = [const { AtomicU64::new(0) }; 3 * EVENTS];
+
+    /// One announcement's bytes `now` against what went up for them `before`.
+    pub(super) fn count(event: Event, before: &[u8], now: &[u8]) {
+        let (mut same, mut differ) = (0u64, 0u64);
+        for (b, n) in before.chunks(GRAIN).zip(now.chunks(GRAIN)) {
+            if b == n {
+                same += b.len() as u64;
+            } else {
+                differ += 1;
+            }
+        }
+        let i = 3 * event as usize;
+        COUNTS[i].fetch_add(now.len() as u64, Ordering::Relaxed);
+        COUNTS[i + 1].fetch_add(same, Ordering::Relaxed);
+        COUNTS[i + 2].fetch_add(differ, Ordering::Relaxed);
+    }
+
+    /// The report's line, per frame.
+    pub(super) fn line(frames: f64) {
+        let c: [u64; 3 * EVENTS] = std::array::from_fn(|i| COUNTS[i].swap(0, Ordering::Relaxed));
+        let (mut all, mut same) = (0u64, 0u64);
+        let mut by = Vec::new();
+        for event in ALL {
+            let i = 3 * event as usize;
+            all += c[i];
+            same += c[i + 1];
+            if c[i] > 0 {
+                by.push(format!(
+                    "{} {:.2} MB, {:.0}% the same, {:.0} runs changed",
+                    event.words(),
+                    c[i] as f64 / 1e6 / frames,
+                    100.0 * c[i + 1] as f64 / c[i] as f64,
+                    c[i + 2] as f64 / frames
+                ));
+            }
+        }
+        tracing::debug!(
+            "the fed graphics heap's announcements per frame against what went up for them before (LARP_HEAP_CHECK=1), in \
+             runs of {GRAIN} bytes: {:.2} MB announced, {:.2} MB of it the same; {}",
+            all as f64 / 1e6 / frames,
+            same as f64 / 1e6 / frames,
+            by.join("; ")
+        );
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn counts_same_and_changed_runs() {
+            let before = vec![7u8; 3 * GRAIN + 10];
+            let mut now = before.clone();
+            now[GRAIN + 5] = 8; // the second run changes
+            now[3 * GRAIN + 9] = 9; // and the short last one
+            let i = 3 * Event::Material as usize;
+            let base = [i, i + 1, i + 2].map(|j| COUNTS[j].load(Ordering::Relaxed));
+            count(Event::Material, &before, &now);
+            let got = [i, i + 1, i + 2].map(|j| COUNTS[j].load(Ordering::Relaxed));
+            assert_eq!(got[0] - base[0], now.len() as u64);
+            assert_eq!(got[1] - base[1], 2 * GRAIN as u64);
+            assert_eq!(got[2] - base[2], 2);
+        }
+    }
+}
 
 /// At a flip, with the check: title memory over the heap's range but the
 /// transient pool against the model, under the feed's lock (no announcement
@@ -1539,6 +1651,7 @@ pub(crate) fn report(frames: f64) {
     if !check_on() {
         return;
     }
+    same::line(frames);
     let [flips, bytes, pages, own] = CHECKED.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames);
     tracing::debug!(
         "the fed graphics heap's check per frame: {flips:.2} flips checked, {bytes:.0} bytes of title memory differing \
