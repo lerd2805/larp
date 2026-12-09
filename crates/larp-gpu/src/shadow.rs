@@ -2250,8 +2250,10 @@ impl Shadow {
         let _zone = larp_tracy::zone_fine!("mirror: shader writes declared");
         // The fed heap: what shaders write stays in its card buffer, and
         // nothing comes back (the title's CPU reads none of it). The list
-        // holds it, as any copy it uses.
+        // holds it, as any copy it uses, and the feed stops trusting what it
+        // sent there (`crate::heapfeed::card_writes`).
         if self.fed {
+            crate::heapfeed::card_writes(address, len);
             list.hold_copy(self);
             return;
         }

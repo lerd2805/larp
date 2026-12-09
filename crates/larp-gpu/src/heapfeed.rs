@@ -60,6 +60,9 @@ use crate::host::{CopyClass, CopyRef};
 use crate::shadow::Shadow;
 use crate::staging::{Made, Piece, Staging, Want};
 
+mod mirror;
+use mirror::Mirror;
+
 /// What the title's announcement was (for the counts only).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Event {
@@ -222,6 +225,13 @@ struct Feed {
     /// The ranges the card alone writes, `[from, to)`, sorted and apart
     /// ([`cards_own`]).
     cards_own: Vec<(usize, usize)>,
+    /// What the card buffer holds as the feed queued it, so that an
+    /// announcement sends only what changed ([`mirror`], [`dedup_on`]).
+    mirror: Option<Mirror>,
+    /// An announcement's bytes as taken, and the ranges of them to send:
+    /// kept between announcements so as not to allocate each time.
+    scratch: Vec<u8>,
+    spans: Vec<(usize, usize)>,
     /// The heap's named parts ([`regions`]), for the check's report.
     #[cfg(feature = "diagnostics")]
     regions: Vec<Region>,
@@ -240,6 +250,9 @@ static FEED: Mutex<Feed> = Mutex::new(Feed {
     queued: Vec::new(),
     staging: Staging::new("upload memory of the fed graphics heap", uploads_made),
     cards_own: Vec::new(),
+    mirror: None,
+    scratch: Vec::new(),
+    spans: Vec::new(),
     #[cfg(feature = "diagnostics")]
     regions: Vec::new(),
     #[cfg(feature = "diagnostics")]
@@ -287,16 +300,86 @@ static RANGE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// Whether copies are queued (asked at every submission).
 static QUEUED: AtomicBool = AtomicBool::new(false);
 
+/// The heap's pages the card writes (a bit per [`mirror::PAGE`] bytes from
+/// the heap's start), made with the card buffer: set when a list that
+/// writes there is recorded ([`card_writes`]) and never cleared. The mirror
+/// does not trust them.
+static CARD_WROTE: OnceLock<Box<[AtomicU64]>> = OnceLock::new();
+
+/// Whether the card wrote page `page` of the heap, as the mirror asks it.
+fn card_wrote() -> impl Fn(usize) -> bool {
+    let bits = CARD_WROTE.get();
+    move |page| {
+        bits.is_some_and(|b| b.get(page / 64).is_some_and(|w| w.load(Ordering::Acquire) & (1 << (page % 64)) != 0))
+    }
+}
+
+/// A list recorded now writes title memory `[address, address + len)` of
+/// the fed heap on the card (`Shadow::gpu_writes`): its pages are the
+/// card's from now on, and every announcement over them goes up whole. Set
+/// before the list can run, so a page compared after it is never taken for
+/// what the feed sent; one compared before is sent or skipped as it would be
+/// without the mirror, and the card's write lands after either way.
+pub(crate) fn card_writes(address: u64, len: u64) {
+    let (start, end) = (RANGE[0].load(Ordering::Acquire), RANGE[1].load(Ordering::Acquire));
+    let (Some(bits), true) = (CARD_WROTE.get(), end != 0) else { return };
+    let (from, to) = (address.max(start), address.saturating_add(len).min(end));
+    if from >= to {
+        return;
+    }
+    let page = mirror::PAGE as u64;
+    let (first, last) = (((from - start) / page) as usize, ((to - 1 - start) / page) as usize);
+    let mut marked = 0u64;
+    let mut p = first;
+    while p <= last {
+        let (word, bit) = (p / 64, p % 64);
+        // Whole words at once where the range covers them.
+        let n = (64 - bit).min(last + 1 - p);
+        let mask = if n == 64 { u64::MAX } else { ((1u64 << n) - 1) << bit };
+        if let Some(w) = bits.get(word) {
+            marked += u64::from((mask & !w.fetch_or(mask, Ordering::AcqRel)).count_ones());
+        }
+        p += n;
+    }
+    if marked > 0 {
+        CARD_PAGES.fetch_add(marked, Ordering::Relaxed);
+    }
+}
+
+/// Pages of the heap marked as the card's since the start ([`card_writes`]).
+static CARD_PAGES: AtomicU64 = AtomicU64::new(0);
+
+/// Pages the mirror holds, for the report (read with no lock).
+static MIRROR_PAGES: AtomicU64 = AtomicU64::new(0);
+
+/// Whether an announcement sends only what differs from what the feed sent
+/// before ([`Mirror`]). On; `LARP_HEAP_DEDUP=0` sends every announced byte
+/// as before, for A/B measurements while it is proven on more systems (to
+/// be removed once it is).
+fn dedup_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !std::env::var("LARP_HEAP_DEDUP").is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false" | "no"));
+        tracing::info!(on, "the fed graphics heap: announcements send only the bytes that changed (LARP_HEAP_DEDUP)");
+        on
+    })
+}
+
 /// Since the last frame line: per [`Event`], copies queued and their bytes;
 /// then ranges refused (in the card's own memory) and their bytes; ranges
 /// dropped before the card buffer was made and their bytes; reads of title
 /// memory that faulted and went through the kernel; microseconds the
 /// feed's lock was held by announcements.
-static COUNTS: [AtomicU64; 2 * EVENTS + 6] = [const { AtomicU64::new(0) }; 2 * EVENTS + 6];
+static COUNTS: [AtomicU64; COUNTED] = [const { AtomicU64::new(0) }; COUNTED];
 const REFUSED: usize = 2 * EVENTS;
 const DROPPED: usize = 2 * EVENTS + 2;
 const FAULTED: usize = 2 * EVENTS + 4;
 const HELD_US: usize = 2 * EVENTS + 5;
+/// Bytes of announcements the mirror found on the card already and did not
+/// send; copies the rest went up in.
+const SPARED: usize = 2 * EVENTS + 6;
+const SENT_COPIES: usize = 2 * EVENTS + 7;
+const COUNTED: usize = 2 * EVENTS + 8;
 
 fn count(at: usize, n: u64) {
     COUNTS[at].fetch_add(n, Ordering::Relaxed);
@@ -384,40 +467,112 @@ impl Feed {
     /// memory made for this range's [`Want`] with the lock let go, taken
     /// first; what of it is not used stays there for the caller to drop
     /// with the lock let go. `Err`: the range needs upload memory not yet
-    /// made, and nothing was taken or queued.
+    /// made; what was queued before it stays queued.
+    ///
+    /// An announcement (`event`) with the mirror goes up in the ranges that
+    /// differ from what the mirror holds ([`Mirror::changed`]). Taken again
+    /// after an `Err`, what went up before it is found the same and is not
+    /// sent twice.
     fn queue(
         &mut self,
         start: usize,
         from: usize,
         to: usize,
         made: &mut Option<Made>,
-        #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))] event: Option<Event>,
+        event: Option<Event>,
+    ) -> Result<(), Want> {
+        #[cfg(feature = "diagnostics")]
+        let measured = self.model.is_some();
+        #[cfg(not(feature = "diagnostics"))]
+        let measured = false;
+        let Some(event) = event.filter(|_| self.mirror.is_some() || measured) else {
+            return self.queue_span(start, from, to, made, None);
+        };
+        let mut now = std::mem::take(&mut self.scratch);
+        now.clear();
+        now.resize(to - from, 0);
+        take(from, now.as_mut_ptr(), to - from);
+        // With the check: how much of it is what went up before.
+        #[cfg(feature = "diagnostics")]
+        let tally = self.model.as_ref().map(|model| same::tally(&model[from - start..to - start], &now));
+        #[cfg(not(feature = "diagnostics"))]
+        let _ = event;
+        let result = if self.mirror.is_some() {
+            self.queue_changed(start, from, &now, made)
+        } else {
+            self.queue_span(start, from, to, made, Some(&now))
+        };
+        #[cfg(feature = "diagnostics")]
+        if let (Ok(()), Some(tally)) = (&result, tally) {
+            same::add(event, tally);
+        }
+        self.scratch = now;
+        result
+    }
+
+    /// `now`, the title's bytes at `from`, queued in the ranges that differ
+    /// from the mirror, which takes them.
+    fn queue_changed(&mut self, start: usize, from: usize, now: &[u8], made: &mut Option<Made>) -> Result<(), Want> {
+        let at = from - start;
+        let mut spans = std::mem::take(&mut self.spans);
+        spans.clear();
+        let marked = card_wrote();
+        if let Some(mirror) = &self.mirror {
+            mirror.changed(at, now, &marked, &mut spans);
+        }
+        let mut sent = 0;
+        let mut result = Ok(());
+        for &(a, b) in &spans {
+            let bytes = &now[a - at..b - at];
+            if let Err(want) = self.queue_span(start, start + a, start + b, made, Some(bytes)) {
+                result = Err(want);
+                break;
+            }
+            if let Some(mirror) = &mut self.mirror {
+                mirror.record(a, bytes, &marked);
+                MIRROR_PAGES.store(mirror.size().0 as u64, Ordering::Relaxed);
+            }
+            sent += b - a;
+            count(SENT_COPIES, 1);
+        }
+        if result.is_ok() {
+            count(SPARED, (now.len() - sent) as u64);
+        }
+        self.spans = spans;
+        result
+    }
+
+    /// Title bytes `[from, to)` into upload memory, taken now or given as
+    /// `src`, and their copy queued.
+    fn queue_span(
+        &mut self,
+        start: usize,
+        from: usize,
+        to: usize,
+        made: &mut Option<Made>,
+        src: Option<&[u8]>,
     ) -> Result<(), Want> {
         let len = (to - from) as u64;
         let Piece { buffer, offset, data, arena } = self.staging.cut_from(len, made)?;
-        // With the check: taken into the model, and from there into the
-        // upload memory (write-combined: not read back).
+        let put = |dst: *mut u8| match src {
+            // SAFETY: `dst` holds `to - from` bytes, the length of `src`,
+            // and is apart from it.
+            Some(bytes) => unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len()) },
+            None => take(from, dst, to - from),
+        };
+        // With the check: into the model, and from there into the upload
+        // memory (write-combined: not read back).
         #[cfg(feature = "diagnostics")]
         if let Some(model) = &mut self.model {
             let beside = &mut model[from - start..to - start];
-            match event {
-                // An announcement: what of it is the same as what went up
-                // before, counted before the model takes the new bytes.
-                Some(event) => {
-                    let mut now = vec![0u8; to - from];
-                    take(from, now.as_mut_ptr(), to - from);
-                    same::count(event, beside, &now);
-                    beside.copy_from_slice(&now);
-                }
-                None => take(from, beside.as_mut_ptr(), to - from),
-            }
+            put(beside.as_mut_ptr());
             // SAFETY: `data` is mapped upload memory of `to - from` bytes,
             // apart from the model.
             unsafe { std::ptr::copy_nonoverlapping(beside.as_ptr(), data, to - from) };
             self.push_queued(buffer, offset, arena, (from - start) as u64, len);
             return Ok(());
         }
-        take(from, data, to - from);
+        put(data);
         self.push_queued(buffer, offset, arena, (from - start) as u64, len);
         Ok(())
     }
@@ -479,6 +634,11 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
             );
         }
         feed.heap = Some(Heap { start, end, shadow: shadow.clone() });
+        if dedup_on() {
+            feed.mirror = Some(Mirror::new(end - start));
+            let words = (end - start).div_ceil(mirror::PAGE).div_ceil(64);
+            let _ = CARD_WROTE.set((0..words).map(|_| AtomicU64::new(0)).collect());
+        }
         // (Before the range: a caller that finds the range finds the copy.)
         let _ = FED.set(shadow.clone());
         RANGE[0].store(start as u64, Ordering::Release);
@@ -487,7 +647,7 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
         drop(made);
         tracing::info!(
             "the title's graphics heap {start:#x}+{len:#x}: one buffer in the card's memory, fed from title memory at the \
-             title's announcements through the copy queue; nothing compared, nothing fetched back, no guards"
+             title's announcements through the copy queue; nothing fetched back, no guards"
         );
         return true;
     }
@@ -822,8 +982,9 @@ mod same {
     /// same as before, runs that differ.
     static COUNTS: [AtomicU64; 3 * EVENTS] = [const { AtomicU64::new(0) }; 3 * EVENTS];
 
-    /// One announcement's bytes `now` against what went up for them `before`.
-    pub(super) fn count(event: Event, before: &[u8], now: &[u8]) {
+    /// One announcement's bytes `now` against what went up for them
+    /// `before`: bytes, bytes in runs the same, runs that differ.
+    pub(super) fn tally(before: &[u8], now: &[u8]) -> [u64; 3] {
         let (mut same, mut differ) = (0u64, 0u64);
         for (b, n) in before.chunks(GRAIN).zip(now.chunks(GRAIN)) {
             if b == n {
@@ -832,10 +993,15 @@ mod same {
                 differ += 1;
             }
         }
+        [now.len() as u64, same, differ]
+    }
+
+    /// A [`tally`] of an announcement of `event` that went up.
+    pub(super) fn add(event: Event, tally: [u64; 3]) {
         let i = 3 * event as usize;
-        COUNTS[i].fetch_add(now.len() as u64, Ordering::Relaxed);
-        COUNTS[i + 1].fetch_add(same, Ordering::Relaxed);
-        COUNTS[i + 2].fetch_add(differ, Ordering::Relaxed);
+        for (j, n) in tally.into_iter().enumerate() {
+            COUNTS[i + j].fetch_add(n, Ordering::Relaxed);
+        }
     }
 
     /// The report's line, per frame.
@@ -876,13 +1042,7 @@ mod same {
             let mut now = before.clone();
             now[GRAIN + 5] = 8; // the second run changes
             now[3 * GRAIN + 9] = 9; // and the short last one
-            let i = 3 * Event::Material as usize;
-            let base = [i, i + 1, i + 2].map(|j| COUNTS[j].load(Ordering::Relaxed));
-            count(Event::Material, &before, &now);
-            let got = [i, i + 1, i + 2].map(|j| COUNTS[j].load(Ordering::Relaxed));
-            assert_eq!(got[0] - base[0], now.len() as u64);
-            assert_eq!(got[1] - base[1], 2 * GRAIN as u64);
-            assert_eq!(got[2] - base[2], 2);
+            assert_eq!(tally(&before, &now), [now.len() as u64, 2 * GRAIN as u64, 2]);
         }
     }
 }
@@ -1737,9 +1897,23 @@ pub(crate) fn report(frames: f64) {
 /// queue was sent, and the submissions put behind it: `crate::host`
 /// `copy_line`.)
 pub(crate) fn line(frames: f64) {
-    let c: [u64; 2 * EVENTS + 6] = std::array::from_fn(|i| COUNTS[i].swap(0, Ordering::Relaxed));
+    let c: [u64; COUNTED] = std::array::from_fn(|i| COUNTS[i].swap(0, Ordering::Relaxed));
     if !made() {
         return;
+    }
+    if dedup_on() {
+        let announced: u64 = (0..EVENTS).map(|e| c[2 * e + 1]).sum();
+        let pages = MIRROR_PAGES.load(Ordering::Relaxed) as usize;
+        tracing::info!(
+            "the fed graphics heap per frame: {:.2} MB announced, {:.2} MB of it on the card already and not sent, the \
+             rest in {:.0} copies; mirror {} pages ({:.0} MB), {} pages written by the card and sent whole",
+            announced as f64 / 1e6 / frames,
+            c[SPARED] as f64 / 1e6 / frames,
+            c[SENT_COPIES] as f64 / frames,
+            pages,
+            (pages * mirror::PAGE) as f64 / 1e6,
+            CARD_PAGES.load(Ordering::Relaxed),
+        );
     }
     let n = |v: u64| v as f64 / frames;
     let mb = |v: u64| v as f64 / 1e6 / frames;
