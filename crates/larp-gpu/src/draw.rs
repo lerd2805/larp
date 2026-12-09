@@ -1278,6 +1278,7 @@ impl Seen {
     /// `list`, with nothing left to do now, and how long that stands;
     /// `texture`: it views a texture.
     fn ready(&mut self, list: &HostList, n: usize, kind: ResourceType, texture: bool) -> Option<Lasts> {
+        let _zone = larp_tracy::zone_fine!("seen: ready");
         if texture {
             (kind == ResourceType::Srv && {
                 self.textures_now(list);
@@ -1304,6 +1305,7 @@ impl Seen {
 
     /// Slot `n`'s view was made readable in `list`, `steady` so.
     fn made_ready(&mut self, list: &HostList, n: usize, steady: Steady) {
+        let _zone = larp_tracy::zone_fine!("seen: made ready");
         match steady {
             Steady::Held { writes } => {
                 self.owned_read.set(n);
@@ -6099,6 +6101,7 @@ impl State {
         read: bool,
         kept: Option<(Own, u32)>,
     ) -> Option<Entry> {
+        let _zone = larp_tracy::zone_fine!("tables: an entry");
         use crate::descriptor::stage::{self, Found, Got};
         #[cfg(feature = "diagnostics")]
         use crate::descriptor::host::drawstat;
@@ -7319,6 +7322,7 @@ fn entry_kind(entry: u32) -> ResourceType {
 /// heap view does not show on 16 bytes (or with no heap view): that entry
 /// is a view like any other.
 fn bytes_word(list: &HostList, host: &crate::descriptor::host::HostHeap, handle: u64) -> Option<u32> {
+    let _zone = larp_tracy::zone_fine!("tables: bytes word");
     let r = crate::descriptor::staged_record(handle)?;
     let (at, len) = crate::descriptor::stage::carried_bytes(&r)?;
     let units = host.heap_view(at, len)?;
@@ -7415,6 +7419,7 @@ fn readable(
     view: &View,
     staged: Option<&crate::descriptor::stage::Taken>,
 ) -> Option<Steady> {
+    let _zone = larp_tracy::zone_fine!("tables: make an entry readable");
     #[cfg(feature = "diagnostics")]
     use crate::descriptor::host::drawstat;
     #[cfg(feature = "diagnostics")]

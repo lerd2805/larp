@@ -1116,6 +1116,7 @@ pub(crate) struct Quick {
 /// whose set still has it: one load each. (A bind whose list named the
 /// slot already names it so; the first use in a list asks [`take`].)
 pub(crate) fn quick(r: &Record) -> Option<Quick> {
+    let _zone = larp_tracy::zone_fine!("stage: quick");
     match r.generation >> KIND_SHIFT {
         0 => {
             let key = entry_made(r.i)?.key.load(Acquire);
@@ -1362,6 +1363,7 @@ pub(crate) enum Got {
 /// list ends. Nothing is taken for the list: no lock of what is found, no
 /// reference count.
 pub(crate) fn take(r: &Record, live: &Live) -> Got {
+    let _zone = larp_tracy::zone_fine!("stage: take a view");
     debug_assert!(live.serial() != 0, "a staged view taken for a list not live");
     match r.generation >> KIND_SHIFT {
         0 => take_kept(r.i, r.generation),

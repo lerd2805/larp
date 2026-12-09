@@ -115,6 +115,7 @@ pub(crate) fn unfilled(table: u64) -> Described {
 /// [`CLASS_SHIFT`]), read from its layout now. None for no description or
 /// no layout. An entry at or past the table's size is left out (said once).
 pub(crate) fn entries(described: Described, out: &mut Vec<u32>) -> Option<u32> {
+    let _zone = larp_tracy::zone_fine!("tablefill: entries");
     let (layout, persistent) = match described {
         Described::None => return None,
         Described::Transient(layout) => (layout, false),
