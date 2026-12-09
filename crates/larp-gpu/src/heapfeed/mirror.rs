@@ -104,6 +104,30 @@ impl Mirror {
         }
     }
 
+    /// Heap offsets `[from, to)` may hold other bytes than the mirror's
+    /// (the card writes there): what it knows of them is forgotten. A run
+    /// in part inside is forgotten whole.
+    pub(super) fn forget(&mut self, from: usize, to: usize) {
+        let mut at = from;
+        while at < to {
+            let page = at / PAGE;
+            let end = ((page + 1) * PAGE).min(to);
+            let (a, b) = (at % PAGE, end - page * PAGE);
+            if let Some(slot) = self.pages.get_mut(page) {
+                if a == 0 && b == PAGE {
+                    if slot.take().is_some() {
+                        self.made -= 1;
+                    }
+                } else if let Some(p) = slot {
+                    for run in a / GRAIN..b.div_ceil(GRAIN) {
+                        p.known &= !(1 << run);
+                    }
+                }
+            }
+            at = end;
+        }
+    }
+
     /// `bytes` were queued at heap offset `at`: the mirror holds them. A run
     /// they cover whole is known from now on; a run they cover in part keeps
     /// what it was (known, it is still right with these bytes in it).
@@ -214,6 +238,21 @@ mod tests {
         again[100] = 4;
         m.record(90, &again[90..110], &none);
         assert!(changed(&m, 0, &again, none).is_empty());
+    }
+
+    #[test]
+    fn forgotten_ranges_are_sent_again() {
+        let mut m = Mirror::new(3 * PAGE);
+        let now = vec![2u8; 3 * PAGE];
+        m.record(0, &now, &none);
+        // Page 1 whole, and [2 * PAGE + 100, 2 * PAGE + 130): runs 1 and 2 of page 2.
+        m.forget(PAGE, 2 * PAGE);
+        m.forget(2 * PAGE + 100, 2 * PAGE + 130);
+        assert_eq!(m.size().0, 2);
+        assert_eq!(changed(&m, 0, &now, none), vec![(PAGE, 2 * PAGE + 192)]);
+        // Sent again, known again.
+        m.record(PAGE, &now[PAGE..2 * PAGE + 192], &none);
+        assert!(changed(&m, 0, &now, none).is_empty());
     }
 
     #[test]

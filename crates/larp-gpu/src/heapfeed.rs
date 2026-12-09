@@ -320,12 +320,38 @@ fn card_wrote() -> impl Fn(usize) -> bool {
 /// before the list can run, so a page compared after it is never taken for
 /// what the feed sent; one compared before is sent or skipped as it would be
 /// without the mirror, and the card's write lands after either way.
+///
+/// A write that begins in the ranges the card alone writes ([`cards_own`])
+/// marks nothing: the mirror forgets those ranges at each flip, and takes
+/// nothing there meanwhile. (A root view has no size, and its write is
+/// declared up to the heap's end: marked, every such write would mark the
+/// rest of the heap.) Writes elsewhere are said, by the place that declared
+/// them, the first few times.
+#[track_caller]
 pub(crate) fn card_writes(address: u64, len: u64) {
     let (start, end) = (RANGE[0].load(Ordering::Acquire), RANGE[1].load(Ordering::Acquire));
     let (Some(bits), true) = (CARD_WROTE.get(), end != 0) else { return };
     let (from, to) = (address.max(start), address.saturating_add(len).min(end));
     if from >= to {
         return;
+    }
+    let own =
+        CARDS_OWN.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|&(a, b)| (a..b).contains(&(from as usize)));
+    if own {
+        count(CARD_OWN_WRITES, 1);
+        return;
+    }
+    count(CARD_OTHER_WRITES, 1);
+    static SAID: AtomicU64 = AtomicU64::new(0);
+    if SAID.fetch_add(1, Ordering::Relaxed) < 16 {
+        tracing::info!(
+            "the fed graphics heap: the card writes {:#x}+{:#x} (heap offset {:#x}) outside its own ranges, declared \
+             at {}: those pages always go up whole",
+            from,
+            to - from,
+            from - start,
+            std::panic::Location::caller()
+        );
     }
     let page = mirror::PAGE as u64;
     let (first, last) = (((from - start) / page) as usize, ((to - 1 - start) / page) as usize);
@@ -379,7 +405,11 @@ const HELD_US: usize = 2 * EVENTS + 5;
 /// send; copies the rest went up in.
 const SPARED: usize = 2 * EVENTS + 6;
 const SENT_COPIES: usize = 2 * EVENTS + 7;
-const COUNTED: usize = 2 * EVENTS + 8;
+/// Card writes declared over the fed heap: beginning in the card's own
+/// ranges, beginning elsewhere ([`card_writes`]).
+const CARD_OWN_WRITES: usize = 2 * EVENTS + 8;
+const CARD_OTHER_WRITES: usize = 2 * EVENTS + 9;
+const COUNTED: usize = 2 * EVENTS + 10;
 
 fn count(at: usize, n: u64) {
     COUNTS[at].fetch_add(n, Ordering::Relaxed);
@@ -910,8 +940,28 @@ pub fn cards_own(ranges: &[(usize, usize)]) {
             _ => joined.push((a, b)),
         }
     }
-    feed().cards_own = joined;
+    // The card writes there from now on: what the mirror knows of those
+    // ranges is forgotten, so that when one is the CPU's again its bytes go
+    // up whatever the mirror held before the card wrote. (Announcements
+    // inside are refused meanwhile, and the mirror takes none of it.)
+    let mut guard = feed();
+    let feed = &mut *guard;
+    if let (Some(heap), Some(mirror)) = (&feed.heap, &mut feed.mirror) {
+        for &(a, b) in &joined {
+            let (a, b) = (a.max(heap.start), b.min(heap.end));
+            if a < b {
+                mirror.forget(a - heap.start, b - heap.start);
+            }
+        }
+        MIRROR_PAGES.store(mirror.size().0 as u64, Ordering::Relaxed);
+    }
+    *CARDS_OWN.lock().unwrap_or_else(|e| e.into_inner()) = joined.clone();
+    feed.cards_own = joined;
 }
+
+/// The ranges the card alone writes as [`cards_own`] last set them, for
+/// [`card_writes`] to ask without the feed's lock.
+static CARDS_OWN: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
 
 /// The heap's named parts are now `named` (the title's frame heaps' buffers
 /// and pools, as the hooks know them): the check reports the bytes that
@@ -1906,13 +1956,16 @@ pub(crate) fn line(frames: f64) {
         let pages = MIRROR_PAGES.load(Ordering::Relaxed) as usize;
         tracing::info!(
             "the fed graphics heap per frame: {:.2} MB announced, {:.2} MB of it on the card already and not sent, the \
-             rest in {:.0} copies; mirror {} pages ({:.0} MB), {} pages written by the card and sent whole",
+             rest in {:.0} copies; mirror {} pages ({:.0} MB), {} pages written by the card and sent whole; card \
+             writes declared {:.1} in its own ranges, {:.1} elsewhere",
             announced as f64 / 1e6 / frames,
             c[SPARED] as f64 / 1e6 / frames,
             c[SENT_COPIES] as f64 / frames,
             pages,
             (pages * mirror::PAGE) as f64 / 1e6,
             CARD_PAGES.load(Ordering::Relaxed),
+            c[CARD_OWN_WRITES] as f64 / frames,
+            c[CARD_OTHER_WRITES] as f64 / frames,
         );
     }
     let n = |v: u64| v as f64 / frames;
