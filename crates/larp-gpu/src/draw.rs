@@ -605,6 +605,7 @@ impl Memo {
     /// found and kept.
     #[track_caller]
     fn find(&mut self, address: u64, len: u64, asker: Asker) -> Option<std::sync::Arc<crate::shadow::Shadow>> {
+        let _zone = larp_tracy::zone_fine!("memo: find a title buffer");
         #[cfg(feature = "diagnostics")]
         use crate::descriptor::host::drawstat;
         #[cfg(not(feature = "diagnostics"))]
@@ -1259,6 +1260,7 @@ impl Seen {
 
     /// Before a bind of `list`'s tables, the state live with serial `live`.
     fn begin(&mut self, list: &HostList, live: u64) {
+        let _zone = larp_tracy::zone_fine!("seen: begin");
         if self.live != live {
             self.clear();
             self.live = live;
@@ -1328,6 +1330,7 @@ impl Seen {
     }
 
     fn refreshes_now(&mut self, list: &HostList) {
+        let _zone = larp_tracy::zone_fine!("seen: refreshes now");
         let epoch = list.refresh_key().1;
         if epoch != self.refresh {
             self.refresh = epoch;
@@ -1338,6 +1341,7 @@ impl Seen {
     }
 
     fn textures_now(&mut self, list: &HostList) {
+        let _zone = larp_tracy::zone_fine!("seen: textures now");
         let writes = list.texture_writes();
         if writes != self.textures {
             self.textures = writes;
@@ -1349,6 +1353,7 @@ impl Seen {
     /// Before a bind's first entry (and only then: an ask of a buffer
     /// object's copy at that bind saw every lock this count includes).
     fn objects_now(&mut self) {
+        let _zone = larp_tracy::zone_fine!("seen: objects now");
         let opened = crate::bufobj::opened();
         if opened != self.opened {
             self.opened = opened;
@@ -1899,6 +1904,7 @@ pub(crate) fn dispatched() -> u64 {
 ///
 /// `size`: what the engine's setter stored for the view (0: nothing).
 fn root_view(list: &HostList, memo: &mut Memo, address: u64, size: u64) -> Option<u64> {
+    let _zone = larp_tracy::zone_fine!("bind: root view");
     // A root view at a null address: a buffer of zeros, what a null view
     // reads, and no copy of the memory from 0 on.
     if crate::shadow::in_null_page(address) {
@@ -2501,6 +2507,7 @@ impl State {
     /// of the block from there on. The bytes are filled when the list is
     /// submitted, once per block and host list.
     fn upload_view(&mut self, list: &HostList, address: u64) -> Option<(ID3D12Resource, u64, u64, u64)> {
+        let _zone = larp_tracy::zone_fine!("bind: upload view");
         let block = self.upload_blocks.iter_mut().find(|b| b.start <= address && address - b.start < b.len)?;
         if block.copy.is_none() {
             let (buffer, offset, gpu, to) = list.scratch_view(block.len)?;
@@ -2621,6 +2628,7 @@ impl State {
     /// pixel stage; `p` itself otherwise, and while the variant is being made
     /// or when it cannot be (drawn whole, as without the mask).
     fn quad_pipeline<'p>(&mut self, p: &'p HostPipeline) -> &'p HostPipeline {
+        let _zone = larp_tracy::zone_fine!("draw: quad pipeline");
         #[cfg(feature = "diagnostics")]
         if self.quad_mask.is_some() {
             self.quad_used();
@@ -3038,6 +3046,7 @@ impl State {
         dword: u32,
         memory: Option<&crate::memory::Ready>,
     ) -> u32 {
+        let _zone = larp_tracy::zone_fine!("bind: host word");
         use larp_shader::emit::{
             USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
         };
@@ -3102,6 +3111,7 @@ impl State {
         compute: bool,
         writes: bool,
     ) -> Option<crate::memory::Ready> {
+        let _zone = larp_tracy::zone_fine!("bind: memory ready");
         let heap = match self.heaps[0] {
             0 => None,
             h => crate::descriptor::heap(h as This).host(),
@@ -3180,6 +3190,7 @@ impl State {
     /// nothing. False if the index buffer has no host copy (the draw is
     /// dropped).
     fn input_buffers(&mut self, list: &HostList, slots: u32, indexed: bool) -> bool {
+        let _zone = larp_tracy::zone_fine!("draw: vertex and index buffers");
         let l = &list.list;
         // Before the finds: a change they do not see moves the count after.
         let at = (list.refresh_key(), crate::descriptor::stage::seq(), crate::frame::current());
@@ -3260,6 +3271,7 @@ impl State {
     /// layouts it needs), unless the list's last uses are as the last note
     /// of these targets left them.
     fn targets_used(&mut self, list: &HostList) {
+        let _zone = larp_tracy::zone_fine!("draw: targets used");
         #[cfg(feature = "diagnostics")]
         use crate::descriptor::host::drawstat;
         const RENDER_TARGET: u32 = 0x4;
@@ -3651,6 +3663,7 @@ impl State {
     /// shortcut: a root view has no size: the view, the refresh and the
     /// copy back cover all that is left of the title's buffer.
     fn root_uav(&mut self, list: &HostList, address: Option<u64>, param: u32, compute: bool, writes: bool) -> bool {
+        let _zone = larp_tracy::zone_fine!("bind: root UAV");
         const UNORDERED: i32 = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0;
         let find = |a: u64| {
             let s = crate::descriptor::host::find_in_list(a, 1)?;
@@ -3744,6 +3757,7 @@ impl State {
     /// first megabyte was never brought up to date - meshes without bodies,
     /// exploded triangles.)
     fn root_srv(&mut self, list: &HostList, address: u64, size: u64, biased: bool) -> Option<u64> {
+        let _zone = larp_tracy::zone_fine!("bind: root SRV");
         #[cfg(feature = "diagnostics")]
         let null = |why: u8| {
             crate::nullviews::path(crate::nullviews::PATH_ROOT);
@@ -5185,6 +5199,7 @@ impl State {
     /// made from the title's record, and the memory of its view made
     /// readable for the draw.
     fn table_entry(&self, list: &HostList, u: &UsedResource, compute: bool) {
+        let _zone = larp_tracy::zone_fine!("bind: table entry past the host");
         let Some(Root::Table(table)) = self.roots_ref(compute).get(usize::from(u.slot)) else {
             return;
         };
@@ -5235,6 +5250,7 @@ impl State {
     /// through the stage's lists; such a stage reads samplers alone through
     /// its tables.)
     fn sampler_tables(&self, list: &HostList, used: &[UsedResource], compute: bool) {
+        let _zone = larp_tracy::zone_fine!("bind: sampler tables");
         #[cfg(feature = "diagnostics")]
         let _whole = {
             use crate::descriptor::host::drawstat;
@@ -5267,6 +5283,7 @@ impl State {
         compute: bool,
         made: &mut Vec<(u8, u32)>,
     ) -> Option<D3D12_GPU_DESCRIPTOR_HANDLE> {
+        let _zone = larp_tracy::zone_fine!("bind: table lists");
         #[cfg(feature = "diagnostics")]
         use crate::descriptor::host::drawstat;
         #[cfg(feature = "diagnostics")]
@@ -5603,6 +5620,7 @@ impl State {
         reads: Reads<'_>,
         built: &mut Built,
     ) -> Option<()> {
+        let _zone = larp_tracy::zone_fine!("tables: stand a table's list");
         use crate::tablefill::{self, N};
         let writes = match described {
             Described::Persistent(i) => tablefill::writes(i),
@@ -6006,6 +6024,7 @@ impl State {
         host: &crate::descriptor::host::HostHeap,
         n: usize,
     ) -> Option<(usize, u64, *mut u32)> {
+        let _zone = larp_tracy::zone_fine!("tables: place lists");
         // (The chunk's buffer is lent for this call, not counted: the list
         // holds the chunk until its reset, `HostList::scratch_view`.)
         let Some((buffer, offset, _, to)) = list.scratch_view(n as u64 * 4) else {
@@ -6032,6 +6051,7 @@ impl State {
         host: &crate::descriptor::host::HostHeap,
         words: &[u32],
     ) -> Option<(usize, u64)> {
+        let _zone = larp_tracy::zone_fine!("tables: put words");
         let (chunk, offset, to) = self.place(list, heap_key, host, words.len())?;
         // SAFETY: room for these words of the list's scratch memory, which
         // nothing else writes.
@@ -6306,6 +6326,7 @@ impl State {
         handle: u64,
         kind: ResourceType,
     ) -> Option<u32> {
+        let _zone = larp_tracy::zone_fine!("tables: an entry's view");
         let Some(view) = crate::descriptor::view(handle) else {
             return Some(host.title_null());
         };
@@ -6332,6 +6353,7 @@ impl State {
         twin: &View,
         kind: ResourceType,
     ) -> Option<u32> {
+        let _zone = larp_tracy::zone_fine!("tables: an entry's twin");
         let index = self.single(heap_key, host)?;
         if let Some(resource) = host.make_held(index, twin) {
             self.held.push(HeldResource(resource));
@@ -7189,6 +7211,7 @@ fn group_base(p: &crate::pipeline::host::HostPipeline) -> Option<(u32, u32)> {
 /// `stride` bytes apart (no root arguments, so no root signature), made
 /// once.
 fn host_signature(kind: u32, stride: u32) -> Option<ID3D12CommandSignature> {
+    let _zone = larp_tracy::zone_fine!("draw: host signature");
     type Made = Vec<((u32, u32), ID3D12CommandSignature)>;
     // Each thread keeps the ones it asked for: the lock is taken at a
     // thread's first ask of a kind only.
